@@ -283,3 +283,43 @@ if (a[0] === 'agents') console.log(JSON.stringify([{ id: 'abc123', status: 'idle
     process.env.PATH = path;
   }
 });
+
+test("a Codex turn the app is still running reads as busy, and --wait stays until its answer", async () => {
+  const { chmodSync } = await import('node:fs');
+  const codex = await import('../lib/codex.js');
+  const id = '01a20000-0000-7000-8000-000000000001';
+  const dir = mkdtempSync(join(tmpdir(), 'ct-codex-'));
+  const turnFile = join(dir, 'turn');
+  // A stand-in for `codex app-server`: one thread owned by another process, its only turn read from turnFile.
+  writeFileSync(join(dir, 'codex'), `#!/usr/bin/env node
+require('readline').createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method } = JSON.parse(line);
+  if (id === undefined) return;
+  const result = method === 'thread/read' ? { thread: { id: '${id}', name: 'Review', source: process.env.CT_SOURCE || 'vscode', status: { type: 'notLoaded' }, updatedAt: Date.now() / 1000 } }
+    : method === 'thread/turns/list' ? { data: [JSON.parse(require('fs').readFileSync(${JSON.stringify(turnFile)}))], nextCursor: null } : {};
+  console.log(JSON.stringify({ id, result }));
+});
+`);
+  chmodSync(join(dir, 'codex'), 0o755);
+  const turn = (status, completedAt, ...answer) => writeFileSync(turnFile, JSON.stringify({
+    status, completedAt, items: [{ type: 'userMessage', content: [{ type: 'text', text: 'hi' }] }, ...answer.map((text) => ({ type: 'agentMessage', text }))],
+  }));
+  const path = process.env.PATH;
+  process.env.PATH = `${dir}:${path}`;
+  try {
+    turn('interrupted', null, 'half');
+    assert.equal((await codex.status(id)).status, 'busy');
+    const reply = codex.waitReply(id, { text: 'hi' }, 20000);
+    setTimeout(() => turn('completed', 5, 'half', 'the whole answer'), 1500);
+    assert.equal((await reply).reply, 'the whole answer');
+    assert.equal((await codex.status(id)).status, 'idle');
+    process.env.CT_SOURCE = 'exec';
+    assert.equal((await codex.send(id, () => 'hi')).run.args[1], 'resume'); // a terminal thread never goes to the app
+    delete process.env.CT_SOURCE;
+    turn('interrupted', 5, 'half');
+    assert.equal((await codex.status(id)).status, 'idle');
+    await assert.rejects(codex.waitReply(id, { text: 'hi' }, 20000), /turn interrupted/);
+  } finally {
+    process.env.PATH = path;
+  }
+});
